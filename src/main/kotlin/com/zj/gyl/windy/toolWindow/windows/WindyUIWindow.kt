@@ -1,584 +1,927 @@
 package com.zj.gyl.windy.toolWindow.windows
 
+import com.intellij.icons.AllIcons
 import com.intellij.ide.util.PropertiesComponent
-import com.intellij.notification.Notification
-import com.intellij.notification.NotificationGroupManager
-import com.intellij.notification.NotificationType
+import com.intellij.openapi.actionSystem.ActionManager
+import com.intellij.openapi.actionSystem.ActionPlaces
+import com.intellij.openapi.actionSystem.AnAction
+import com.intellij.openapi.actionSystem.AnActionEvent
+import com.intellij.openapi.actionSystem.DefaultActionGroup
 import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.project.Project
+import com.intellij.openapi.ui.ComboBox
+import com.intellij.openapi.ui.Messages
 import com.intellij.openapi.wm.ToolWindow
-import com.intellij.openapi.wm.WindowManager
-import com.intellij.ui.AnimatedIcon
+import com.intellij.ui.components.JBLabel
 import com.intellij.ui.components.JBPanel
 import com.intellij.ui.components.JBScrollPane
-import com.intellij.util.ui.AsyncProcessIcon
+import com.intellij.ui.components.JBTabbedPane
+import com.intellij.ui.table.JBTable
+import com.intellij.util.ui.JBFont
 import com.intellij.util.ui.JBUI
 import com.intellij.util.ui.UIUtil
 import com.zj.gyl.windy.services.DataLoadListener
 import com.zj.gyl.windy.services.WindyApplicationService
 import com.zj.gyl.windy.services.entity.Constants
+import com.zj.gyl.windy.services.entity.PipelineHistoryDto
+import com.zj.gyl.windy.services.entity.ServiceDto
 import com.zj.gyl.windy.services.entity.StatusType
-import com.zj.gyl.windy.services.entity.WorkTask
-import com.zj.gyl.windy.toolWindow.CustomNode
-import java.awt.*
+import com.zj.gyl.windy.services.exception.AuthException
+import com.zj.gyl.windy.toolWindow.ui.MutedCellRenderer
+import com.zj.gyl.windy.toolWindow.ui.PrimaryCellRenderer
+import com.zj.gyl.windy.toolWindow.ui.PriorityCellRenderer
+import com.zj.gyl.windy.toolWindow.ui.StatusCellRenderer
+import com.zj.gyl.windy.toolWindow.ui.WindyNotifier
+import java.awt.BorderLayout
+import java.awt.Dimension
+import java.awt.GridBagConstraints
+import java.awt.GridBagLayout
+import java.awt.Point
+import java.awt.Toolkit
 import java.awt.datatransfer.StringSelection
 import java.awt.event.MouseAdapter
 import java.awt.event.MouseEvent
-import java.util.*
-import java.util.stream.Collectors
-import javax.swing.*
-import javax.swing.tree.DefaultMutableTreeNode
-import javax.swing.tree.DefaultTreeCellRenderer
-import javax.swing.tree.DefaultTreeModel
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import javax.swing.Icon
+import javax.swing.JCheckBoxMenuItem
+import javax.swing.JComponent
+import javax.swing.JMenu
+import javax.swing.JMenuItem
+import javax.swing.JPanel
+import javax.swing.JPopupMenu
+import javax.swing.ListSelectionModel
+import javax.swing.SwingUtilities
+import javax.swing.table.AbstractTableModel
+import javax.swing.table.TableCellRenderer
 
-
+/**
+ * 业务主界面：遵循 IDEA 工具窗口的原生结构与视觉规范。
+ * 页面结构为平台 Tab + ActionToolbar + JBTable，
+ * 颜色、字体均取自平台主题 token，自动适配明暗主题、HiDPI 与经典/新 UI。
+ * 退出登录作为工具窗口标题栏操作（title action）展示。
+ */
 class WindyUIWindow(private val toolWindow: ToolWindow) {
+
     private val project: Project = toolWindow.project
-    private var selectedNode: DefaultMutableTreeNode? = null
-    private var parentNode: DefaultMutableTreeNode? = null
-    private var globalTree: JTree? = null
-    private var dataMap: HashMap<String, Any> = HashMap()
-    fun getContent() = JBPanel<JBPanel<*>>().apply {
-        layout = BorderLayout()
+    private val windyService: WindyApplicationService
+        get() = ApplicationManager.getApplication().getService(WindyApplicationService::class.java)
 
-        //创建树节点
-        val root = DefaultMutableTreeNode("Windy")
-        val workPlat = DefaultMutableTreeNode("个人工作台")
-        val demandNode = DefaultMutableTreeNode("需求")
-        val bugNode = DefaultMutableTreeNode("缺陷")
-        val workNode = DefaultMutableTreeNode("任务")
-        val pipeline = DefaultMutableTreeNode("流水线")
-        workPlat.add(demandNode)
-        workPlat.add(bugNode)
-        workPlat.add(workNode)
-        root.add(workPlat)
-        root.add(pipeline)
+    private val demandModel = ItemTableModel(ItemKind.DEMAND)
+    private val bugModel = ItemTableModel(ItemKind.BUG)
+    private val workModel = ItemTableModel(ItemKind.WORK)
+    private val historyModel = PipelineHistoryTableModel()
+    private val demandCountLabel = JBLabel()
+    private val bugCountLabel = JBLabel()
+    private val workCountLabel = JBLabel()
+    private val historyCountLabel = JBLabel()
+    private val serviceCombo = ComboBox<ServiceDto>(emptyArray())
+    private var historyTable: JBTable? = null
+    private var updatingServices = false
 
-        val tree = JTree(root)
-        globalTree = tree
-        tree.isOpaque = false
-        tree.background = UIUtil.getPanelBackground()
-        bindSubTreeNode(tree, demandNode, bugNode, workNode, pipeline)
-        var cellRenderer = CustomTreeCellRenderer()
-        cellRenderer.backgroundNonSelectionColor = UIUtil.getPanelBackground()
-        tree.cellRenderer = cellRenderer
-
-        //绑定右侧菜单
-        bindRightMenu(tree)
-        val scrollPane = JScrollPane(tree)
-        scrollPane.border = BorderFactory.createEmptyBorder()
-        scrollPane.background = UIUtil.getPanelBackground()
-        add(scrollPane, BorderLayout.CENTER)
-
-        //开始添加底部按钮
-        val (addWorkBtn, btnRefresh) = addBottomButtons(toolWindow)
-        addWorkBtn.addActionListener {
-            //新增创建工作项的表单
-            createWorkFormUI(tree, demandNode, bugNode, workNode, pipeline)
+    fun getContent(): JPanel {
+        installTitleActions()
+        val root = JBPanel<JBPanel<*>>(BorderLayout())
+        val tabbedPane = JBTabbedPane().apply {
+            addTab("需求", AllIcons.General.Note, createItemTab(ItemKind.DEMAND, demandModel, demandCountLabel))
+            addTab("缺陷", AllIcons.General.Warning, createItemTab(ItemKind.BUG, bugModel, bugCountLabel))
+            addTab("任务", AllIcons.General.TodoDefault, createItemTab(ItemKind.WORK, workModel, workCountLabel))
+            addTab("流水线", AllIcons.Actions.Execute, createPipelineTab())
+            addTab("AI 助手", AllIcons.Actions.Lightning, AiAssistantPanel(project).getContent())
         }
-        btnRefresh.addActionListener {
-            //点击刷新按钮，重新绑定下树得到子节点
-            bindSubTreeNode(tree, demandNode, bugNode, workNode, pipeline)
+        root.add(tabbedPane, BorderLayout.CENTER)
+        refreshAll()
+        return root
+    }
 
+    private fun installTitleActions() {
+        val logout = object : AnAction("退出登录", "退出当前账号", AllIcons.Actions.Exit) {
+            override fun actionPerformed(e: AnActionEvent) {
+                confirmLogout()
+            }
+        }
+        toolWindow.setTitleActions(listOf(logout))
+    }
+
+    private fun styleItemTable(table: JBTable, kind: ItemKind) {
+        table.setShowGrid(false)
+        table.intercellSpacing = Dimension(0, 0)
+        table.fillsViewportHeight = true
+        table.autoCreateRowSorter = true
+        table.selectionModel.selectionMode = ListSelectionModel.SINGLE_SELECTION
+        table.rowHeight = table.getFontMetrics(table.font).height + JBUI.scale(8)
+        table.emptyText.text = "暂无${kind.title}数据"
+        when (kind) {
+            ItemKind.DEMAND -> {
+                configureColumn(table, 0, PrimaryCellRenderer(), 300)
+                configureColumn(table, 1, StatusCellRenderer(), 90, 120)
+                configureColumn(table, 2, PriorityCellRenderer(), 80, 100)
+                configureColumn(table, 3, MutedCellRenderer(), 160)
+            }
+            ItemKind.BUG -> {
+                configureColumn(table, 0, PrimaryCellRenderer(), 300)
+                configureColumn(table, 1, StatusCellRenderer(), 90, 120)
+                configureColumn(table, 2, PriorityCellRenderer(), 80, 100)
+                configureColumn(table, 3, MutedCellRenderer(), 110, 140)
+                configureColumn(table, 4, MutedCellRenderer(), 160)
+            }
+            ItemKind.WORK -> {
+                configureColumn(table, 0, StatusCellRenderer(), 110, 140)
+                configureColumn(table, 1, PrimaryCellRenderer(), 280)
+                configureColumn(table, 2, MutedCellRenderer(), 170)
+            }
         }
     }
 
-    class CustomTreeCellRenderer : DefaultTreeCellRenderer() {
-        private fun resizeIcon(icon: Icon, width: Int, height: Int): Icon {
-            val img = (icon as ImageIcon).image
-            val resizedImg = img.getScaledInstance(width, height, Image.SCALE_SMOOTH)
-            return ImageIcon(resizedImg)
+    private fun configureColumn(
+        table: JBTable,
+        index: Int,
+        renderer: TableCellRenderer,
+        preferredWidth: Int,
+        maxWidth: Int = -1
+    ) {
+        table.columnModel.getColumn(index).apply {
+            cellRenderer = renderer
+            this.preferredWidth = JBUI.scale(preferredWidth)
+            if (maxWidth > 0) {
+                this.maxWidth = JBUI.scale(maxWidth)
+            }
         }
+    }
 
-        private val parentIconMap: Map<String, Icon> = mapOf(
-            "缺陷" to resizeIcon(ImageIcon(javaClass.classLoader.getResource("icons/bug.png")), 12, 12),
-            "需求" to resizeIcon(ImageIcon(javaClass.classLoader.getResource("icons/demand.png")), 12, 12),
-            "任务" to resizeIcon(ImageIcon(javaClass.classLoader.getResource("icons/task.png")), 12, 12),
-            "流水线" to resizeIcon(ImageIcon(javaClass.classLoader.getResource("icons/pipeline.png")), 12, 12)
+    private fun createItemTab(kind: ItemKind, model: ItemTableModel, countLabel: JBLabel): JComponent {
+        val table = JBTable(model)
+        styleItemTable(table, kind)
+        attachItemListeners(table, kind, model)
+
+        val actions = mutableListOf<AnAction>()
+        if (kind == ItemKind.WORK) {
+            actions.add(toolbarAction("新增工作项", "新增工作项", AllIcons.General.Add) { openNewWorkDialog() })
+        }
+        actions.add(
+            toolbarAction("刷新${kind.title}", "刷新${kind.title}列表", AllIcons.Actions.Refresh) {
+                refreshKind(kind)
+            }
         )
 
-        override fun getTreeCellRendererComponent(
-            tree: JTree?,
-            value: Any?,
-            selected: Boolean,
-            expanded: Boolean,
-            leaf: Boolean,
-            row: Int,
-            hasFocus: Boolean
-        ): Component {
-            val component = super.getTreeCellRendererComponent(tree, value, selected, expanded, leaf, row, hasFocus)
-            if (leaf) {
-                if (component is JLabel && value is DefaultMutableTreeNode) {
-                    value?.let {
-                        val parentNode = value.parent as? DefaultMutableTreeNode
-                        val parentName = ((parentNode?.userObject as? String) ?: "任务").split(" ")[0]
-                        val icon = parentIconMap[parentName]
-                        component.icon = icon
-                        if (parentIconMap.keys.contains(value.userObject as? String)) {
-                            component.icon = openIcon
-                        }
-                        if (it is CustomNode && it.loading){
-                            component.text = "[运行中] ${it.name}"
-                            component.toolTipText = "[${it.name}]流水线正在运行中..."
-                        }
-                    }
+        val toolbarPanel = JBPanel<JBPanel<*>>(BorderLayout()).apply {
+            border = JBUI.Borders.empty(4, 8, 4, 4)
+            isOpaque = false
+        }
+        countLabel.font = JBFont.small()
+        countLabel.foreground = UIUtil.getContextHelpForeground()
+        toolbarPanel.add(countLabel, BorderLayout.WEST)
+        toolbarPanel.add(createToolbar(table, actions), BorderLayout.EAST)
 
+        val panel = JBPanel<JBPanel<*>>(BorderLayout())
+        panel.add(toolbarPanel, BorderLayout.NORTH)
+        panel.add(JBScrollPane(table).apply { border = JBUI.Borders.empty(0) }, BorderLayout.CENTER)
+        return panel
+    }
+
+    private fun createPipelineTab(): JComponent {
+        serviceCombo.addActionListener { if (!updatingServices) loadHistoriesForSelectedService() }
+        serviceCombo.preferredSize = Dimension(JBUI.scale(220), serviceCombo.preferredSize.height)
+
+        val table = JBTable(historyModel)
+        styleHistoryTable(table)
+        attachHistoryListeners(table)
+        historyTable = table
+
+        val refreshServicesButton = createToolbar(
+            table,
+            listOf(toolbarAction("", "刷新服务列表", AllIcons.Actions.Refresh) { refreshServices() })
+        )
+        val selectors = JBPanel<JBPanel<*>>(GridBagLayout()).apply {
+            border = JBUI.Borders.empty(6, 8, 2, 8)
+            isOpaque = false
+        }
+        selectors.add(
+            JBLabel("服务").apply { foreground = UIUtil.getContextHelpForeground() },
+            GridBagConstraints().apply {
+                gridx = 0
+                gridy = 0
+                anchor = GridBagConstraints.WEST
+                insets = JBUI.insets(0, 0, 0, 8)
+            }
+        )
+        selectors.add(
+            serviceCombo,
+            GridBagConstraints().apply {
+                gridx = 1
+                gridy = 0
+                anchor = GridBagConstraints.WEST
+            }
+        )
+        selectors.add(
+            refreshServicesButton,
+            GridBagConstraints().apply {
+                gridx = 2
+                gridy = 0
+                anchor = GridBagConstraints.WEST
+                insets = JBUI.insets(0, 4, 0, 0)
+            }
+        )
+        selectors.add(
+            JBPanel<JBPanel<*>>().apply { isOpaque = false },
+            GridBagConstraints().apply {
+                gridx = 3
+                gridy = 0
+                weightx = 1.0
+                fill = GridBagConstraints.HORIZONTAL
+            }
+        )
+
+        val actions = listOf(
+            toolbarAction("运行", "选择流水线与分支并触发运行", AllIcons.Actions.Execute) { openRunPipelineDialog() },
+            toolbarAction("创建变更", "为当前服务创建代码变更", AllIcons.General.Add) { openCreateChangeDialog() },
+            toolbarAction("取消执行", "取消选中的运行中执行记录", AllIcons.Actions.Suspend) { cancelSelectedHistory() },
+            toolbarAction("刷新记录", "刷新当前服务的流水线执行记录", AllIcons.Actions.Refresh) {
+                loadHistoriesForSelected()
+            }
+        )
+
+        val actionPanel = JBPanel<JBPanel<*>>(BorderLayout()).apply {
+            border = JBUI.Borders.empty(2, 8, 4, 4)
+            isOpaque = false
+        }
+        historyCountLabel.font = JBFont.small()
+        historyCountLabel.foreground = UIUtil.getContextHelpForeground()
+        actionPanel.add(historyCountLabel, BorderLayout.WEST)
+        actionPanel.add(createToolbar(table, actions), BorderLayout.EAST)
+
+        val header = JBPanel<JBPanel<*>>(BorderLayout())
+        header.add(selectors, BorderLayout.CENTER)
+        header.add(actionPanel, BorderLayout.SOUTH)
+
+        val panel = JBPanel<JBPanel<*>>(BorderLayout())
+        panel.add(header, BorderLayout.NORTH)
+        panel.add(JBScrollPane(table).apply { border = JBUI.Borders.empty(0) }, BorderLayout.CENTER)
+        return panel
+    }
+
+    private fun styleHistoryTable(table: JBTable) {
+        table.setShowGrid(false)
+        table.intercellSpacing = Dimension(0, 0)
+        table.fillsViewportHeight = true
+        table.autoCreateRowSorter = true
+        table.selectionModel.selectionMode = ListSelectionModel.SINGLE_SELECTION
+        table.rowHeight = table.getFontMetrics(table.font).height + JBUI.scale(8)
+        table.emptyText.text = "暂无流水线执行记录"
+        table.columnModel.getColumn(0).apply {
+            cellRenderer = StatusCellRenderer()
+            preferredWidth = JBUI.scale(90)
+            maxWidth = JBUI.scale(110)
+        }
+        table.columnModel.getColumn(1).apply {
+            cellRenderer = PrimaryCellRenderer()
+            preferredWidth = JBUI.scale(180)
+        }
+        table.columnModel.getColumn(2).apply {
+            cellRenderer = PrimaryCellRenderer()
+            preferredWidth = JBUI.scale(140)
+        }
+        table.columnModel.getColumn(3).apply {
+            cellRenderer = MutedCellRenderer()
+            preferredWidth = JBUI.scale(150)
+        }
+        table.columnModel.getColumn(4).apply {
+            cellRenderer = MutedCellRenderer()
+            preferredWidth = JBUI.scale(70)
+        }
+        table.columnModel.getColumn(5).apply {
+            cellRenderer = MutedCellRenderer()
+            preferredWidth = JBUI.scale(150)
+        }
+    }
+
+    private fun attachItemListeners(table: JBTable, kind: ItemKind, model: ItemTableModel) {
+        table.addMouseListener(object : MouseAdapter() {
+            override fun mousePressed(e: MouseEvent) = handlePopup(e)
+
+            override fun mouseReleased(e: MouseEvent) = handlePopup(e)
+
+            private fun handlePopup(e: MouseEvent) {
+                if (!e.isPopupTrigger) return
+                val row = table.rowAtPoint(e.point)
+                if (row < 0) return
+                table.setRowSelectionInterval(row, row)
+                val item = model.getRow(table.convertRowIndexToModel(row))
+                showItemPopup(table, kind, item, e.point)
+            }
+
+            override fun mouseClicked(e: MouseEvent) {
+                if (e.clickCount == 2 && SwingUtilities.isLeftMouseButton(e)) {
+                    val row = table.rowAtPoint(e.point)
+                    if (row < 0) return
+                    model.getRow(table.convertRowIndexToModel(row))?.let { copyToClipboard(it.id) }
                 }
             }
-            return component
+        })
+    }
+
+    private fun attachHistoryListeners(table: JBTable) {
+        table.addMouseListener(object : MouseAdapter() {
+            override fun mousePressed(e: MouseEvent) = handlePopup(e)
+
+            override fun mouseReleased(e: MouseEvent) = handlePopup(e)
+
+            private fun handlePopup(e: MouseEvent) {
+                if (!e.isPopupTrigger) return
+                val row = table.rowAtPoint(e.point)
+                if (row < 0) return
+                table.setRowSelectionInterval(row, row)
+                val history = historyModel.getRow(table.convertRowIndexToModel(row)) ?: return
+                val menu = JPopupMenu()
+                if (history.status == PIPELINE_STATUS_RUNNING) {
+                    val cancelItem = JMenuItem("取消执行")
+                    cancelItem.addActionListener { cancelHistoryExecution(history) }
+                    menu.add(cancelItem)
+                    menu.addSeparator()
+                }
+                val copyHistory = JMenuItem("复制历史 ID")
+                copyHistory.addActionListener { copyToClipboard(history.historyId) }
+                val copyPipeline = JMenuItem("复制流水线 ID")
+                copyPipeline.addActionListener { copyToClipboard(history.pipelineId) }
+                val copyBranch = JMenuItem("复制分支")
+                copyBranch.addActionListener { copyToClipboard(history.branch) }
+                menu.add(copyHistory)
+                menu.add(copyPipeline)
+                menu.add(copyBranch)
+                menu.show(table, e.point.x, e.point.y)
+            }
+
+            override fun mouseClicked(e: MouseEvent) {
+                if (e.clickCount == 2 && SwingUtilities.isLeftMouseButton(e)) {
+                    val row = table.rowAtPoint(e.point)
+                    if (row >= 0) {
+                        historyModel.getRow(table.convertRowIndexToModel(row))?.let { copyToClipboard(it.historyId) }
+                    }
+                }
+            }
+        })
+    }
+
+    private fun createToolbar(table: JBTable, actions: List<AnAction>): JComponent {
+        val group = DefaultActionGroup()
+        actions.forEach { group.add(it) }
+        val toolbar = ActionManager.getInstance().createActionToolbar(
+            ActionPlaces.TOOLWINDOW_CONTENT,
+            group,
+            true
+        )
+        toolbar.targetComponent = table
+        return toolbar.component
+    }
+
+    private fun toolbarAction(
+        text: String,
+        tooltip: String,
+        icon: Icon,
+        handler: () -> Unit
+    ): AnAction = object : AnAction(text, tooltip, icon) {
+        override fun actionPerformed(e: AnActionEvent) {
+            handler()
         }
     }
 
-    private fun JBPanel<JBPanel<*>>.addBottomButtons(toolWindow: ToolWindow): Pair<JButton, JButton> {
-        val panel = JPanel(GridBagLayout())
-        val addWorkBtn = JButton("+ 新增工作项")
-        val btnRefresh = JButton("刷新")
-
-        // Create a popup menu
-        val popupMenu = JPopupMenu().apply {
-            add(JMenuItem("退出登录")).addActionListener {
-                // Handle logout action
-                PropertiesComponent.getInstance().setValue(Constants.WINDY_TOKEN_KEY, "")
-                switchToBusinessPage()
+    private fun showItemPopup(table: JBTable, kind: ItemKind, item: ItemRow?, point: Point) {
+        item ?: return
+        val menu = JPopupMenu()
+        val statuses = statusListFor(kind)
+        val statusMenu = JMenu("切换状态")
+        if (statuses.isEmpty()) {
+            val loadingItem = JMenuItem("状态列表加载中...")
+            loadingItem.isEnabled = false
+            statusMenu.add(loadingItem)
+        } else {
+            statuses.forEach { status ->
+                val menuItem = JCheckBoxMenuItem(status.statusName, status.value == item.status)
+                menuItem.addActionListener {
+                    if (status.value != item.status) {
+                        changeItemStatus(kind, item, status.value, status.statusName)
+                    }
+                }
+                statusMenu.add(menuItem)
             }
         }
-
-        val popupButton = JButton("⚙\uFE0F 操作").apply {
-            addActionListener {
-                popupMenu.show(this, 0, -popupMenu.preferredSize.height) // Position above the button
-            }
-        }
-
-        val gbc = GridBagConstraints()
-        gbc.fill = GridBagConstraints.HORIZONTAL
-        gbc.weightx = 1.0
-        gbc.gridx = 1
-        gbc.gridy = 0
-        panel.add(btnRefresh, gbc)
-
-        gbc.weightx = 0.0
-        gbc.gridx = 2
-        gbc.gridy = 0
-        panel.add(popupButton, gbc)
-
-        gbc.weightx = 0.0
-        gbc.gridx = 0
-        gbc.gridy = 0
-        panel.add(addWorkBtn, gbc)
-
-        add(panel, BorderLayout.SOUTH)
-        return Pair(addWorkBtn, btnRefresh)
+        menu.add(statusMenu)
+        menu.addSeparator()
+        val copyItem = JMenuItem("复制 ID")
+        copyItem.addActionListener { copyToClipboard(item.id) }
+        menu.add(copyItem)
+        menu.show(table, point.x, point.y)
     }
 
-
-    private fun createWorkFormUI(
-        tree: JTree,
-        demandNode: DefaultMutableTreeNode,
-        bugNode: DefaultMutableTreeNode,
-        workNode: DefaultMutableTreeNode,
-        pipeline: DefaultMutableTreeNode
-    ) {
-        val ideFrame = WindowManager.getInstance().getIdeFrame(project)
-        val frame = ideFrame!!.component as? JFrame
-
-        val dialog = JDialog(frame, "新增工作项", true)
-        dialog.layout = GridBagLayout()
-        val gbc = GridBagConstraints()
-
-        // 设置默认权重和填充
-        gbc.insets = JBUI.insets(5)
-        gbc.fill = GridBagConstraints.NONE
-        gbc.anchor = GridBagConstraints.NORTH
-
-        // 第一行：工作项名称和输入框
-        gbc.gridx = 0
-        gbc.gridy = 0
-        gbc.weightx = 0.0
-        dialog.add(JLabel("工作项名称:"), gbc)
-
-        gbc.gridx = 1
-        gbc.fill = GridBagConstraints.HORIZONTAL
-        gbc.weightx = 1.0
-        val nameField = JTextArea(4, 20) // 设定较大的输入框
-        val scrollNamePane = JScrollPane(nameField)
-        dialog.add(scrollNamePane, gbc)
-
-        // 第二行：关联需求/缺陷ID和下拉框
-        gbc.gridx = 0
-        gbc.gridy = 1
-        gbc.fill = GridBagConstraints.NONE
-        gbc.weightx = 0.0
-        dialog.add(JLabel("关联需求/缺陷ID:"), gbc)
-
-        gbc.gridx = 1
-        gbc.fill = GridBagConstraints.HORIZONTAL
-        gbc.weightx = 1.0
-        class SelectItem(var id: String, var name: String) {
-            override fun toString(): String {
-                return name
+    private fun changeItemStatus(kind: ItemKind, item: ItemRow, status: Int, statusName: String) {
+        executeAsync({
+            when (kind) {
+                ItemKind.DEMAND -> windyService.updateDemandStatus(item.id, status)
+                ItemKind.BUG -> windyService.updateBugStatus(item.id, status)
+                ItemKind.WORK -> windyService.updateWorkStatus(item.id, status)
             }
-        }
-
-        val windyService = ApplicationManager.getApplication().getService(WindyApplicationService::class.java)
-        val items = windyService.demandPage!!.getList().stream().map {
-            SelectItem(it.demandId, it.demandName)
-        }.collect(Collectors.toList())
-        val bugItems = windyService.bugPage!!.getList().stream().map {
-            SelectItem(it.bugId, it.bugName)
-        }.collect(Collectors.toList())
-        items.addAll(bugItems)
-
-        val idComboBox = JComboBox(items.toTypedArray())
-        dialog.add(idComboBox, gbc)
-
-        // 第三行：工作项描述和输入框
-        gbc.gridx = 0
-        gbc.gridy = 2
-        gbc.fill = GridBagConstraints.NONE
-        gbc.weightx = 0.0
-        dialog.add(JLabel("工作项描述:"), gbc)
-
-        gbc.gridx = 1
-        gbc.fill = GridBagConstraints.BOTH
-        gbc.weightx = 1.0
-        val descriptionField = JTextArea(5, 20) // 设定较大的输入框
-        dialog.add(JScrollPane(descriptionField), gbc)
-
-        // 添加确认和取消按钮
-        val buttonPanel = JPanel()
-        buttonPanel.layout = FlowLayout(FlowLayout.RIGHT)
-        val okButton = JButton("确认")
-        val cancelButton = JButton("取消")
-
-        buttonPanel.add(okButton)
-        buttonPanel.add(cancelButton)
-
-        gbc.gridx = 0
-        gbc.gridy = 3
-        gbc.gridwidth = 2
-        gbc.anchor = GridBagConstraints.EAST
-        gbc.fill = GridBagConstraints.NONE
-        dialog.add(buttonPanel, gbc)
-
-        // 设置按钮点击事件
-        okButton.addActionListener {
-            // 处理确认操作
-            val name = nameField.text
-            val description = descriptionField.text
-            val selectedItem = idComboBox.selectedItem as? SelectItem
-            if (selectedItem == null) {
-                showNotification("提示", "关联需求/缺陷Id不能为空", NotificationType.ERROR)
+        }) { success ->
+            if (success) {
+                WindyNotifier.info(project, kind.title, "[${item.name}] 状态已更新为 $statusName")
+                refreshKind(kind)
             } else {
-                val result = windyService.createWork(WorkTask(description, name, selectedItem!!.id))
-                if (result) {
-                    showNotification("提示", "添加任务成功!")
-                    dialog.dispose()
-                    bindSubTreeNode(tree, demandNode, bugNode, workNode, pipeline)
-                } else {
-                    showNotification("提示", "创建工作项任务失败", NotificationType.ERROR)
-                }
+                WindyNotifier.error(project, kind.title, "[${item.name}] 状态更新失败")
             }
-
         }
-
-        cancelButton.addActionListener {
-            dialog.dispose()
-        }
-        dialog.setSize(600, 400) // 设置宽度为 600，高度可以根据需要调整
-        dialog.setLocationRelativeTo(null) // 确保对话框在屏幕中央显示
-        dialog.isVisible = true
     }
 
-    private fun bindRightMenu(tree: JTree) {
-        val windyService = ApplicationManager.getApplication().getService(WindyApplicationService::class.java)
-        windyService.load()
-
-        tree.addMouseListener(object : MouseAdapter() {
-            override fun mouseClicked(e: MouseEvent?) {
-                super.mouseClicked(e);
-                var x = e!!.x
-                var y = e.y
-                if (e.clickCount == 2) {
-                    //双击加载流水线
-                    dbClickLoadPipelines(tree, e, windyService)
+    private fun refreshAll() {
+        refreshServices()
+        windyService.load(
+            onComplete = {
+                SwingUtilities.invokeLater {
+                    refreshDemand()
+                    refreshBug()
+                    refreshWork()
                 }
+            },
+            onAuthExpired = { switchToLoginPage() }
+        )
+    }
 
-                if (e.getButton() == MouseEvent.BUTTON3) {
-                    val menu = JPopupMenu()
-                    var location = tree.getPathForLocation(e!!.x, e.y)
-                    selectedNode = location?.lastPathComponent as? DefaultMutableTreeNode
-                    parentNode = selectedNode?.parent as? DefaultMutableTreeNode
-                    if (selectedNode?.isLeaf == true) {
-                        menu.removeAll()
-                        //右键切换需求、缺陷、工作项状态
-                        if(isSpaceRightMenu(parentNode?.userObject.toString())){
-                            exchangeSpaceStatus(tree, x, y, menu)
-                        }
+    private fun refreshKind(kind: ItemKind) {
+        when (kind) {
+            ItemKind.DEMAND -> refreshDemand()
+            ItemKind.BUG -> refreshBug()
+            ItemKind.WORK -> refreshWork()
+        }
+    }
 
-                        //右键切换执行和查询流水线状态
-                        var pipelineNode = selectedNode?.parent?.parent as? DefaultMutableTreeNode
-                        if(isPipelineRightMenu(pipelineNode?.userObject.toString())){
-                            exchangePipelineStatus(selectedNode!!, menu)
-                        }
-                        tree.setSelectionPath(location);
-                        menu.show(tree, x, y);
-                    }
-                }
-            }
+    private fun refreshDemand() {
+        windyService.asyncDemandData(uiListener {
+            val page = windyService.demandPage ?: return@uiListener
+            demandCountLabel.text = "共 ${page.total} 条"
+            demandModel.setRows(page.getList().map { item ->
+                ItemRow(
+                    id = item.demandId,
+                    name = item.demandName,
+                    status = item.status,
+                    statusName = statusNameFor(ItemKind.DEMAND, item.status),
+                    level = item.level,
+                    createTime = item.createTime
+                )
+            })
         })
     }
 
-    private fun exchangePipelineStatus(currentNode: DefaultMutableTreeNode, menu: JPopupMenu) {
-        val windyService = ApplicationManager.getApplication().getService(WindyApplicationService::class.java)
-        val runMenu = JMenuItem("运行流水线")
-        runMenu.addActionListener {
-            currentNode.let {
-                var pipeline = it as CustomNode
-                var result = windyService.runPipeline(pipeline.relatedId)
-                if (result) {
-                    showNotification("流水线: ${it}", "运行流水线成功!")
-                    var pipelineStatus = windyService.getPipelineStatus(pipeline.relatedId)
-                    it.loading = pipelineStatus.status == 4
-                } else {
-                    showError("流水线: ${it}", "运行流水线失败!")
-                }
-            }
-        }
-        val refreshMenu = JMenuItem("刷新状态")
-        refreshMenu.addActionListener {
-            currentNode.let {
-                var pipeline = it as CustomNode
-                var pipelineStatus = windyService.getPipelineStatus(pipeline.relatedId)
-                it.loading = pipelineStatus.status == 4
-                if (Objects.nonNull(pipelineStatus)) {
-                    showNotification("流水线: ${it}", "状态刷新成功!")
-                } else {
-                    showError("流水线: ${it}", "状态刷新失败!")
-                }
-            }
-        }
-        menu.add(runMenu)
-        menu.add(refreshMenu)
-    }
-
-    private fun exchangeSpaceStatus(tree: JTree, x: Int, y: Int, menu: JPopupMenu) {
-        val changeMenu = JMenuItem("切换状态")
-        changeMenu.addActionListener {
-            parentNode?.let {
-                val windyService = ApplicationManager.getApplication().getService(WindyApplicationService::class.java)
-                val parentName = it.userObject.toString()
-                val statusMenu = JPopupMenu()
-                var statusList: List<StatusType> = ArrayList()
-                if (parentName.contains("需求")) {
-                    statusList = windyService.demandStatusList
-                }
-                if (parentName.contains("缺陷")) {
-                    statusList = windyService.bugStatusList
-                }
-                if (parentName.contains("任务")) {
-                    statusList = windyService.workStatusList
-                }
-
-                statusList.forEach {
-                    val menuItem = JMenuItem(it.statusName)
-                    menuItem.addActionListener {
-                        val itemName = (it.source as JMenuItem).text
-                        selectedNode?.let {
-                            val customNode = it as? CustomNode
-                            if (parentName.contains("需求")) {
-                                val status = exchangeStatusValue(windyService.demandStatusList, itemName)
-                                val result = windyService.updateDemandStatus(customNode?.relatedId.toString(), status!!)
-                                showNotification("需求","[${customNode?.name}]状态切换${if (result) "成功" else "失败"}")
-                            }
-                            if (parentName.contains("缺陷")) {
-                                val status = exchangeStatusValue(windyService.bugStatusList, itemName)
-                                val result = windyService.updateBugStatus(customNode?.relatedId.toString(), status!!)
-                                showNotification("缺陷","[${customNode?.name}]状态切换${if (result) "成功" else "失败"}")
-                            }
-                            if (parentName.contains("任务")) {
-                                val status = exchangeStatusValue(windyService.workStatusList, itemName)
-                                val result = windyService.updateWorkStatus(customNode?.relatedId.toString(), status!!)
-                                showNotification("任务","[${customNode?.name}]状态切换${if (result) "成功" else "失败"}")
-                            }
-                            windyService.load()
-                        }
-                    }
-                    statusMenu.add(menuItem)
-                }
-                statusMenu.show(tree, x, y)
-            }
-        }
-        menu.add(changeMenu)
-    }
-
-    private fun dbClickLoadPipelines(
-        tree: JTree,
-        e: MouseEvent,
-        windyService: WindyApplicationService
-    ) {
-        var location = tree.getPathForLocation(e!!.x, e.y)
-        var currentNode = location?.lastPathComponent as? DefaultMutableTreeNode
-        var parentNode = currentNode?.parent as? DefaultMutableTreeNode
-        if (currentNode?.isLeaf == true && isPipelineRightMenu(parentNode?.userObject.toString())) {
-            currentNode.let {
-                val customNode = it as? CustomNode
-                customNode?.relatedId?.let { it1 ->
-                    windyService.asyncPipelineData(it1, object : DataLoadListener {
-                        override fun load() {
-                            windyService.pipelineList!!.forEach {
-                                currentNode.add(
-                                    CustomNode(
-                                        it.pipelineName, it.pipelineId, it.status == 4
-                                    )
-                                )
-                            }
-                            reloadNode(tree, currentNode)
-                        }
-
-                        override fun expire() {
-                            TODO("Not yet implemented")
-                        }
-                    })
-                }
-            }
-        }
-    }
-
-    private fun reloadNode(tree: JTree, currentNode: DefaultMutableTreeNode) {
-        val model = tree.model as DefaultTreeModel
-        model.nodeStructureChanged(currentNode)
-    }
-
-    private fun isSpaceRightMenu(text: String) = text.contains("需求") ||text.contains("缺陷")
-            || text.contains("任务")
-
-    private fun isPipelineRightMenu(text: String) = text.contains("流水线")
-
-    private fun exchangeStatusValue(statusList: List<StatusType>, menuName: String): Int? {
-        statusList.forEach {
-            if (it.statusName == menuName) {
-                return it.value
-            }
-        }
-        return null
-    }
-
-    private fun exchangeStatusName(statusList: List<StatusType>, value: Int): String? {
-        statusList.forEach {
-            if (it.value == value) {
-                return "[" + it.statusName + "] "
-            }
-        }
-        return ""
-    }
-
-    fun showNotification(title: String, tip: String) {
-        showNotification(title, tip, NotificationType.INFORMATION)
-    }
-
-    fun showError(title: String, tip: String) {
-        showNotification(title, tip, NotificationType.ERROR)
-    }
-
-    fun showNotification(title: String, tip: String, notifyType: NotificationType) {
-        var titleName = title
-        if (title.length > 19) {
-            titleName = title.substring(0, 19) + ".."
-        }
-        val notificationGroup =
-            NotificationGroupManager.getInstance().getNotificationGroup("Windy Notification Group")
-        val notification: Notification = notificationGroup.createNotification(titleName, tip, notifyType)
-        notification.notify(project)
-    }
-
-    private fun bindSubTreeNode(
-        tree: JTree,
-        demandNode: DefaultMutableTreeNode,
-        bugNode: DefaultMutableTreeNode,
-        workNode: DefaultMutableTreeNode,
-        service: DefaultMutableTreeNode
-    ) {
-        val windyService = ApplicationManager.getApplication().getService(WindyApplicationService::class.java)
-        windyService.load()
-
-        windyService.asyncServiceData(object : DataLoadListener {
-            override fun load() {
-                service.removeAllChildren()
-                service.userObject = "流水线 (双击展开)"
-                for (item in windyService.serviceList!!) {
-                    service.add(CustomNode(item.serviceName, item.serviceId))
-                    dataMap.put(item.serviceId, item)
-                    reloadTree(tree)
-                }
-            }
-
-            override fun expire() {
-                switchToBusinessPage()
-            }
-        })
-
-        windyService.asyncDemandData(object : DataLoadListener {
-            override fun load() {
-                demandNode.removeAllChildren()
-                demandNode.userObject = "需求 (${windyService.demandPage!!.total})"
-                for (item in windyService.demandPage!!.getList()) {
-                    println("${item.demandName} ========= ${item.status}")
-                    val statusName = exchangeStatusName(windyService.demandStatusList, item.status)
-                    demandNode.add(CustomNode(statusName + item.demandName, item.demandId))
-                    dataMap.put(item.demandId, item)
-                    reloadTree(tree)
-                }
-            }
-
-            override fun expire() {
-                switchToBusinessPage()
-            }
-        })
-        windyService.asyncBugData(object : DataLoadListener {
-            override fun load() {
-                bugNode.removeAllChildren()
-                val bugPage = windyService.bugPage ?: return
-                bugNode.userObject = "缺陷 (${bugPage!!.total})"
-                for (item in bugPage!!.getList()) {
-                    val statusName = exchangeStatusName(windyService.bugStatusList, item.status)
-                    bugNode.add(CustomNode(statusName + item.bugName, item.bugId))
-                    dataMap.put(item.bugId, item)
-                    reloadTree(tree)
-                }
-            }
-            override fun expire() {
-                switchToBusinessPage()
-            }
-        })
-        windyService.asyncWorkData(object : DataLoadListener {
-            override fun load() {
-                workNode.removeAllChildren()
-                workNode.userObject = "任务 (${windyService.workPage!!.total})"
-                for (item in windyService.workPage!!.getList()) {
-                    val statusName = exchangeStatusName(windyService.bugStatusList, item.status)
-                    workNode.add(CustomNode(statusName + item.taskName, item.taskId))
-                    dataMap.put(item.taskId, item)
-                    reloadTree(tree)
-                }
-            }
-
-            override fun expire() {
-                switchToBusinessPage()
-            }
+    private fun refreshBug() {
+        windyService.asyncBugData(uiListener {
+            val page = windyService.bugPage ?: return@uiListener
+            bugCountLabel.text = "共 ${page.total} 条"
+            bugModel.setRows(page.getList().map { item ->
+                ItemRow(
+                    id = item.bugId,
+                    name = item.bugName,
+                    status = item.status,
+                    statusName = statusNameFor(ItemKind.BUG, item.status),
+                    level = item.level,
+                    createTime = item.createTime
+                )
+            })
         })
     }
 
-    private fun reloadTree(tree: JTree) {
-        val model = tree.model as DefaultTreeModel
-        model.reload()
+    private fun refreshWork() {
+        windyService.asyncWorkData(uiListener {
+            val page = windyService.workPage ?: return@uiListener
+            workCountLabel.text = "共 ${page.total} 条"
+            workModel.setRows(page.getList().map { item ->
+                ItemRow(
+                    id = item.taskId,
+                    name = item.taskName,
+                    status = item.status,
+                    statusName = statusNameFor(ItemKind.WORK, item.status),
+                    createTime = item.createTime
+                )
+            })
+        })
     }
 
-    private fun switchToBusinessPage() {
+    private fun refreshServices() {
+        windyService.asyncServiceData(uiListener {
+            val services = windyService.serviceList.orEmpty()
+            updatingServices = true
+            try {
+                val previous = serviceCombo.selectedItem as? ServiceDto
+                serviceCombo.removeAllItems()
+                services.forEach { serviceCombo.addItem(it) }
+                val restored = services.firstOrNull { it.serviceId == previous?.serviceId }
+                    ?: services.firstOrNull()
+                if (restored != null) serviceCombo.selectedItem = restored
+            } finally {
+                updatingServices = false
+            }
+            loadHistoriesForSelectedService()
+        })
+    }
+
+    private fun loadHistoriesForSelectedService() {
+        val service = serviceCombo.selectedItem as? ServiceDto
+        if (service == null) {
+            historyModel.setRows(emptyList())
+            historyCountLabel.text = ""
+            return
+        }
+        loadHistoriesFor(service.serviceId)
+    }
+
+    private fun loadHistoriesFor(serviceId: String) {
+        windyService.asyncPipelineHistories(serviceId, uiListener {
+            if (currentServiceId() != serviceId) return@uiListener
+            val page = windyService.pipelineHistoryPage
+            historyCountLabel.text = "共 ${page?.total ?: 0} 条"
+            historyModel.setRows(page?.getList().orEmpty().map { history ->
+                PipelineHistoryRow(
+                    historyId = history.historyId.orEmpty(),
+                    pipelineId = history.pipelineId.orEmpty(),
+                    pipelineName = history.pipelineName?.takeIf { it.isNotBlank() }
+                        ?: history.pipelineId.orEmpty(),
+                    branch = history.branch.orEmpty(),
+                    statusName = pipelineStatusName(history.pipelineStatus),
+                    status = history.pipelineStatus,
+                    stageText = historyStageText(history),
+                    durationText = historyDurationText(history),
+                    timeText = formatTimestamp(history.startTime ?: history.createTime)
+                )
+            })
+        })
+    }
+
+    private fun loadHistoriesForSelected() {
+        val serviceId = currentServiceId()
+        if (serviceId == null) {
+            WindyNotifier.info(project, "流水线", "请先选择服务")
+            return
+        }
+        loadHistoriesFor(serviceId)
+    }
+
+    private fun currentServiceId(): String? =
+        (serviceCombo.selectedItem as? ServiceDto)?.serviceId
+
+    private fun openRunPipelineDialog() {
+        val service = serviceCombo.selectedItem as? ServiceDto
+        if (service == null) {
+            WindyNotifier.info(project, "流水线", "请先选择服务")
+            return
+        }
+        val dialog = RunPipelineDialog(project, service, windyService) { switchToLoginPage() }
+        if (!dialog.showAndGet()) return
+        val pipeline = dialog.selectedPipeline ?: return
+        val branch = dialog.selectedBranch
+        executeAsync({ windyService.runPipeline(pipeline.pipelineId, service.serviceId, branch) }) { success ->
+            if (success) {
+                WindyNotifier.info(project, "流水线", "[${pipeline.pipelineName}] 已触发运行")
+                loadHistoriesFor(service.serviceId)
+            } else {
+                WindyNotifier.error(project, "流水线", "[${pipeline.pipelineName}] 运行失败")
+            }
+        }
+    }
+
+    private fun openCreateChangeDialog() {
+        val service = serviceCombo.selectedItem as? ServiceDto
+        if (service == null) {
+            WindyNotifier.info(project, "流水线", "请先选择服务")
+            return
+        }
+        val dialog = CreateChangeDialog(project, service, windyService) { switchToLoginPage() }
+        if (!dialog.showAndGet()) return
+        val request = dialog.request ?: return
+        executeAsync({ windyService.createChange(request) }) { branch ->
+            if (branch != null) {
+                val branchTip = if (branch.isNotBlank()) "，分支 $branch" else ""
+                WindyNotifier.info(project, "流水线", "创建变更成功$branchTip")
+            } else {
+                WindyNotifier.error(project, "流水线", "创建变更失败")
+            }
+        }
+    }
+
+    private fun cancelSelectedHistory() {
+        val table = historyTable ?: return
+        val row = table.selectedRow
+        if (row < 0) {
+            WindyNotifier.info(project, "流水线", "请先选择要取消的执行记录")
+            return
+        }
+        val history = historyModel.getRow(table.convertRowIndexToModel(row)) ?: return
+        cancelHistoryExecution(history)
+    }
+
+    private fun cancelHistoryExecution(history: PipelineHistoryRow) {
+        if (history.status != PIPELINE_STATUS_RUNNING) {
+            WindyNotifier.info(project, "流水线", "仅运行中的执行记录可以取消")
+            return
+        }
+        val result = Messages.showYesNoDialog(
+            project,
+            "确认取消执行【${history.pipelineName}】？取消后将停止正在运行的节点。",
+            "取消执行",
+            "确认取消",
+            "再想想",
+            Messages.getWarningIcon()
+        )
+        if (result != Messages.YES) return
+        executeAsync({ windyService.cancelPipelineExecution(history.historyId) }) { accepted ->
+            if (accepted) {
+                WindyNotifier.info(project, "流水线", "已发送取消指令")
+            } else {
+                WindyNotifier.warn(project, "流水线", "取消指令未被受理，该执行可能已结束")
+            }
+            loadHistoriesForSelected()
+        }
+    }
+
+    private fun pipelineStatusName(status: Int?): String = when (status) {
+        1 -> "成功"
+        2 -> "失败"
+        3 -> "超时"
+        4 -> "运行中"
+        5 -> "忽略失败"
+        6 -> "已停止"
+        else -> "未执行"
+    }
+
+    private fun historyStageText(history: PipelineHistoryDto): String {
+        val stageName = history.currentStageName?.takeIf { it.isNotBlank() } ?: return "-"
+        val total = history.stageTotal ?: 0
+        return if (total > 0) "$stageName (${history.stageDone ?: 0}/$total)" else stageName
+    }
+
+    private fun historyDurationText(history: PipelineHistoryDto): String {
+        val durationMs = history.duration ?: history.startTime?.let { start ->
+            history.endTime?.takeIf { it >= start }?.let { it - start }
+        } ?: return "-"
+        val seconds = (durationMs / 1000).coerceAtLeast(0)
+        return if (seconds < 60) "${seconds}s" else "${seconds / 60}m${seconds % 60}s"
+    }
+
+    private fun openNewWorkDialog() {
+        val dialog = NewWorkDialog(project, windyService)
+        if (!dialog.showAndGet()) return
+        val work = dialog.workTask ?: return
+        executeAsync({ windyService.createWork(work) }) { success ->
+            if (success) {
+                WindyNotifier.info(project, "任务", "添加工作项成功")
+                refreshKind(ItemKind.WORK)
+            } else {
+                WindyNotifier.error(project, "任务", "创建工作项失败")
+            }
+        }
+    }
+
+    private fun confirmLogout() {
+        val result = Messages.showYesNoDialog(
+            project,
+            "确定要退出登录吗？",
+            "退出登录",
+            Messages.getQuestionIcon()
+        )
+        if (result == Messages.YES) {
+            PropertiesComponent.getInstance().setValue(Constants.WINDY_TOKEN_KEY, "")
+            switchToLoginPage()
+        }
+    }
+
+    private fun statusListFor(kind: ItemKind): List<StatusType> = when (kind) {
+        ItemKind.DEMAND -> windyService.demandStatusList
+        ItemKind.BUG -> windyService.bugStatusList
+        ItemKind.WORK -> windyService.workStatusList
+    }
+
+    private fun statusNameFor(kind: ItemKind, status: Int): String {
+        return statusListFor(kind).firstOrNull { it.value == status }?.statusName ?: "状态 $status"
+    }
+
+    private fun uiListener(onLoad: () -> Unit): DataLoadListener = object : DataLoadListener {
+        override fun load() {
+            SwingUtilities.invokeLater { onLoad() }
+        }
+
+        override fun expire() {
+            switchToLoginPage()
+        }
+    }
+
+    private fun <T> executeAsync(task: () -> T, onSuccess: (T) -> Unit) {
+        ApplicationManager.getApplication().executeOnPooledThread {
+            try {
+                val result = task()
+                SwingUtilities.invokeLater { onSuccess(result) }
+            } catch (e: AuthException) {
+                SwingUtilities.invokeLater { switchToLoginPage() }
+            } catch (e: Exception) {
+                SwingUtilities.invokeLater {
+                    WindyNotifier.error(project, "Windy", e.message ?: "请求失败")
+                }
+            }
+        }
+    }
+
+    private fun copyToClipboard(value: String) {
+        val selection = StringSelection(value)
+        Toolkit.getDefaultToolkit().systemClipboard.setContents(selection, selection)
+        WindyNotifier.info(project, "复制成功", value)
+    }
+
+    private fun switchToLoginPage() {
         SwingUtilities.invokeLater {
+            toolWindow.setTitleActions(emptyList())
             val contentManager = toolWindow.contentManager
-            val content = contentManager.factory.createContent(LoginUIWindow(toolWindow).getContent(), null, false)
+            val content = contentManager.factory.createContent(
+                LoginUIWindow(toolWindow).getContent(),
+                null,
+                false
+            )
             contentManager.removeAllContents(true)
             contentManager.addContent(content)
+        }
+    }
+}
+
+private enum class ItemKind(val title: String) {
+    DEMAND("需求"), BUG("缺陷"), WORK("任务")
+}
+
+private data class ItemRow(
+    val id: String,
+    val name: String,
+    val status: Int,
+    val statusName: String,
+    val level: Int = 0,
+    val createTime: Long = 0
+)
+
+/**
+ * 优先级单元格：展示为 高/中/低，携带原始 level 以保证排序符合语义。
+ */
+private class PriorityCell(private val level: Int) : Comparable<PriorityCell> {
+    override fun compareTo(other: PriorityCell): Int {
+        val left = if (level in 1..3) level else Int.MAX_VALUE
+        val right = if (other.level in 1..3) other.level else Int.MAX_VALUE
+        return left.compareTo(right)
+    }
+
+    override fun toString(): String = when (level) {
+        1 -> "高"
+        2 -> "中"
+        3 -> "低"
+        else -> "-"
+    }
+}
+
+/**
+ * 停滞时间单元格：ageMs 为创建时间到当前的毫秒差，负数表示缺少创建时间；
+ * 排序按停滞时长升序，未知值排在最后。
+ */
+private class StagnationCell(private val ageMs: Long) : Comparable<StagnationCell> {
+    override fun compareTo(other: StagnationCell): Int {
+        val left = if (ageMs < 0) Long.MAX_VALUE else ageMs
+        val right = if (other.ageMs < 0) Long.MAX_VALUE else other.ageMs
+        return left.compareTo(right)
+    }
+
+    override fun toString(): String = if (ageMs < 0) "-" else stagnationDuration(ageMs)
+}
+
+private fun stagnationDuration(diff: Long): String {
+    val minute = 60_000L
+    val hour = 60 * minute
+    val day = 24 * hour
+    return when {
+        diff < minute -> "刚刚"
+        diff < hour -> "${diff / minute} 分钟"
+        diff < day -> {
+            val hours = diff / hour
+            val minutes = (diff % hour) / minute
+            if (minutes > 0) "$hours 小时 $minutes 分" else "$hours 小时"
+        }
+        else -> {
+            val days = diff / day
+            val hours = (diff % day) / hour
+            if (hours > 0) "$days 天 $hours 小时" else "$days 天"
+        }
+    }
+}
+
+private fun formatTimestamp(millis: Long?): String {
+    if (millis == null || millis <= 0) return "-"
+    return SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.getDefault()).format(Date(millis))
+}
+
+private class ItemTableModel(private val kind: ItemKind) : AbstractTableModel() {
+    private val columns: Array<String> = when (kind) {
+        ItemKind.DEMAND -> arrayOf("需求名称", "状态", "优先级", "创建时间")
+        ItemKind.BUG -> arrayOf("缺陷名称", "状态", "优先级", "停滞时间", "创建时间")
+        ItemKind.WORK -> arrayOf("状态", "名称", "ID")
+    }
+    private var rows: List<ItemRow> = emptyList()
+
+    fun setRows(newRows: List<ItemRow>) {
+        rows = newRows
+        fireTableDataChanged()
+    }
+
+    fun getRow(index: Int): ItemRow? = rows.getOrNull(index)
+
+    override fun getRowCount(): Int = rows.size
+
+    override fun getColumnCount(): Int = columns.size
+
+    override fun getColumnName(column: Int): String = columns[column]
+
+    override fun getColumnClass(columnIndex: Int): Class<*> = when (kind) {
+        ItemKind.DEMAND -> if (columnIndex == 2) PriorityCell::class.java else String::class.java
+        ItemKind.BUG -> when (columnIndex) {
+            2 -> PriorityCell::class.java
+            3 -> StagnationCell::class.java
+            else -> String::class.java
+        }
+        ItemKind.WORK -> String::class.java
+    }
+
+    override fun isCellEditable(rowIndex: Int, columnIndex: Int): Boolean = false
+
+    override fun getValueAt(rowIndex: Int, columnIndex: Int): Any {
+        val row = rows[rowIndex]
+        return when (kind) {
+            ItemKind.DEMAND -> when (columnIndex) {
+                0 -> row.name
+                1 -> row.statusName
+                2 -> PriorityCell(row.level)
+                else -> formatTimestamp(row.createTime)
+            }
+            ItemKind.BUG -> when (columnIndex) {
+                0 -> row.name
+                1 -> row.statusName
+                2 -> PriorityCell(row.level)
+                3 -> StagnationCell(
+                    if (row.createTime > 0) {
+                        (System.currentTimeMillis() - row.createTime).coerceAtLeast(0)
+                    } else {
+                        -1
+                    }
+                )
+                else -> formatTimestamp(row.createTime)
+            }
+            ItemKind.WORK -> when (columnIndex) {
+                0 -> row.statusName
+                1 -> row.name
+                else -> row.id
+            }
+        }
+    }
+}
+
+private const val PIPELINE_STATUS_RUNNING = 4
+
+private data class PipelineHistoryRow(
+    val historyId: String,
+    val pipelineId: String,
+    val pipelineName: String,
+    val branch: String,
+    val statusName: String,
+    val status: Int,
+    val stageText: String,
+    val durationText: String,
+    val timeText: String
+)
+
+private class PipelineHistoryTableModel : AbstractTableModel() {
+    private val columns = arrayOf("状态", "流水线", "分支", "阶段", "耗时", "执行时间")
+    private var rows: List<PipelineHistoryRow> = emptyList()
+
+    fun setRows(newRows: List<PipelineHistoryRow>) {
+        rows = newRows
+        fireTableDataChanged()
+    }
+
+    fun getRow(index: Int): PipelineHistoryRow? = rows.getOrNull(index)
+
+    override fun getRowCount(): Int = rows.size
+
+    override fun getColumnCount(): Int = columns.size
+
+    override fun getColumnName(column: Int): String = columns[column]
+
+    override fun isCellEditable(rowIndex: Int, columnIndex: Int): Boolean = false
+
+    override fun getValueAt(rowIndex: Int, columnIndex: Int): Any {
+        val row = rows[rowIndex]
+        return when (columnIndex) {
+            0 -> row.statusName
+            1 -> row.pipelineName
+            2 -> row.branch.ifBlank { "-" }
+            3 -> row.stageText
+            4 -> row.durationText
+            else -> row.timeText
         }
     }
 }
