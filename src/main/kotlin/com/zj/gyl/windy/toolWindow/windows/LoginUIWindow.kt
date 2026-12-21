@@ -2,237 +2,236 @@ package com.zj.gyl.windy.toolWindow.windows
 
 import com.intellij.ide.util.PropertiesComponent
 import com.intellij.openapi.application.ApplicationManager
-import com.intellij.openapi.diagnostic.thisLogger
+import com.intellij.openapi.diagnostic.logger
+import com.intellij.openapi.util.IconLoader
 import com.intellij.openapi.wm.ToolWindow
+import com.intellij.ui.components.ActionLink
+import com.intellij.ui.components.JBLabel
+import com.intellij.ui.components.JBPasswordField
+import com.intellij.ui.components.JBPanel
+import com.intellij.ui.components.JBTextField
+import com.intellij.util.IconUtil
+import com.intellij.util.ui.JBFont
+import com.intellij.util.ui.JBUI
+import com.intellij.util.ui.UIUtil
 import com.zj.gyl.windy.services.WindyApplicationService
 import com.zj.gyl.windy.services.entity.Constants
 import com.zj.gyl.windy.services.entity.LoginParam
-import java.awt.*
-import java.awt.event.ComponentAdapter
-import java.awt.event.ComponentEvent
-import java.util.*
-import javax.swing.*
+import com.zj.gyl.windy.services.exception.AuthException
+import java.awt.BorderLayout
+import java.awt.Component
+import java.awt.Dimension
+import java.awt.GridBagConstraints
+import java.awt.GridBagLayout
+import javax.swing.Box
+import javax.swing.BoxLayout
+import javax.swing.Icon
+import javax.swing.JButton
+import javax.swing.JPanel
+import javax.swing.SwingUtilities
 
+/**
+ * 登录页：遵循 IDEA 原生表单风格。
+ * 使用平台组件、字体层级与主题色，自动适配明暗主题、HiDPI 与经典/新 UI。
+ */
 class LoginUIWindow(val toolWindow: ToolWindow) {
 
-    private fun resizeIcon(icon: Icon, width: Int, height: Int): Icon {
-        val img = (icon as ImageIcon).image
-        val resizedImg = img.getScaledInstance(width, height, Image.SCALE_SMOOTH)
-        return ImageIcon(resizedImg)
-    }
+    private val project get() = toolWindow.project
 
     fun getContent(): JPanel {
-        val mainPanel = JPanel(GridBagLayout())
+        toolWindow.setTitleActions(emptyList())
+        val properties = PropertiesComponent.getInstance()
+
+        val errorLabel = JBLabel(" ").apply {
+            foreground = JBUI.CurrentTheme.NotificationError.foregroundColor()
+        }
+        val userInput = JBTextField().apply {
+            text = properties.getValue(Constants.WINDY_USER_KEY).orEmpty()
+        }
+        val passwordInput = JBPasswordField()
+        val loginButton = JButton("登录")
+
+        fun showError(message: String) {
+            errorLabel.text = message.ifEmpty { " " }
+        }
+
+        fun submit() {
+            showError("")
+            doLogin(
+                userInput.text.trim(),
+                String(passwordInput.password),
+                loginButton,
+                ::showError
+            )
+        }
+
+        userInput.addActionListener { submit() }
+        passwordInput.addActionListener { submit() }
+        loginButton.addActionListener { submit() }
+
+        // 纵向排列标签与输入框：输入框占满表单宽度，登录按钮与输入框等宽
+        val form = JBPanel<JBPanel<*>>(GridBagLayout()).apply { isOpaque = false }
+        val field = GridBagConstraints()
+        field.gridx = 0
+        field.weightx = 1.0
+        field.fill = GridBagConstraints.HORIZONTAL
+
+        field.gridy = 0
+        field.insets = JBUI.insets(0, 0, 4, 0)
+        form.add(JBLabel("用户名"), field)
+
+        field.gridy = 1
+        field.insets = JBUI.insets(0, 0, 12, 0)
+        form.add(userInput, field)
+
+        field.gridy = 2
+        field.insets = JBUI.insets(0, 0, 4, 0)
+        form.add(JBLabel("密码"), field)
+
+        field.gridy = 3
+        field.insets = JBUI.insets(0, 0, 4, 0)
+        form.add(passwordInput, field)
+
+        field.gridy = 4
+        field.insets = JBUI.insets(0, 0, 8, 0)
+        form.add(errorLabel, field)
+
+        field.gridy = 5
+        field.insets = JBUI.insets(0, 0, 8, 0)
+        form.add(loginButton, field)
+
+        field.gridy = 6
+        field.weightx = 0.0
+        field.fill = GridBagConstraints.NONE
+        field.anchor = GridBagConstraints.WEST
+        field.insets = JBUI.insets(0)
+        form.add(ActionLink("服务配置") { openSettingsDialog() }, field)
+
+        // 表单宽度由外层 BoxLayout 控制：随面板宽度自适应，最宽 MAX_FORM_WIDTH。
+        // 不用 columns 固定文本域首选宽度，否则面板略窄时 GridBagLayout 会把整列压缩到最小宽度（输入框变小）。
+        val formHolder = object : JBPanel<JBPanel<*>>() {
+            override fun getMaximumSize(): Dimension {
+                return Dimension(JBUI.scale(MAX_FORM_WIDTH), preferredSize.height)
+            }
+        }
+        formHolder.layout = BorderLayout()
+        formHolder.isOpaque = false
+        formHolder.add(form, BorderLayout.CENTER)
+
+        val column = JBPanel<JBPanel<*>>().apply {
+            layout = BoxLayout(this, BoxLayout.Y_AXIS)
+            isOpaque = false
+            border = JBUI.Borders.empty(16)
+        }
+        column.add(Box.createVerticalGlue())
+        column.add(brandPanel())
+        column.add(Box.createVerticalStrut(JBUI.scale(16)))
+        formHolder.alignmentX = Component.CENTER_ALIGNMENT
+        column.add(formHolder)
+        column.add(Box.createVerticalGlue())
+
+        val root = JBPanel<JBPanel<*>>(BorderLayout())
+        root.add(column, BorderLayout.CENTER)
+        return root
+    }
+
+    /**
+     * 品牌区：Logo + 标题 + 副标题，垂直居中排列。
+     */
+    private fun brandPanel(): JPanel {
+        val brand = JBPanel<JBPanel<*>>(GridBagLayout()).apply { isOpaque = false }
         val gbc = GridBagConstraints()
-
-        // 增加填充使内容上下居中
-        gbc.weightx = 1.0
-        gbc.weighty = 0.1
         gbc.gridx = 0
+        gbc.anchor = GridBagConstraints.CENTER
+
         gbc.gridy = 0
-        mainPanel.add(Box.createGlue(), gbc)
+        gbc.insets = JBUI.insets(0, 0, 8, 0)
+        brand.add(JBLabel(scaledLogo(JBUI.scale(44))), gbc)
 
-        addImageIcon(gbc, mainPanel)
-
-        // 表单部分设置为水平居中
-        val (nameField, passwordField, confirmButton) = addLoginForm(gbc, mainPanel)
-
-        // 设置按钮放置在底部右下角，宽度保持为50
-        addSettingButton(gbc, mainPanel, confirmButton, nameField, passwordField)
-        return mainPanel
-    }
-
-    private fun addSettingButton(
-        gbc: GridBagConstraints,
-        mainPanel: JPanel,
-        confirmButton: JButton,
-        nameField: JTextField,
-        passwordField: JPasswordField
-    ) {
-        val settingsButton = JButton("设置")
-        gbc.gridx = 1
-        gbc.gridy = 4
-        gbc.anchor = GridBagConstraints.SOUTHEAST
-        gbc.insets = Insets(10, 10, 10, 10)
-        gbc.gridwidth = 1
-        gbc.fill = GridBagConstraints.NONE
-        mainPanel.add(settingsButton, gbc)
-        settingsButton.preferredSize = Dimension(50, settingsButton.preferredSize.height)
-
-        // Confirm Button Action
-        confirmButton.addActionListener {
-            val server = PropertiesComponent.getInstance().getValue(Constants.WINDY_SERVER_KEY)
-            if (Objects.isNull(server)) {
-                JOptionPane.showMessageDialog(mainPanel, "服务地址未设置，请点击设置按钮配置")
-                return@addActionListener
-            }
-
-            if (authenticateUser(nameField.text, String(passwordField.password))) {
-                PropertiesComponent.getInstance().setValue(Constants.WINDY_USER_KEY, nameField.text)
-                switchToBusinessPage()
-            } else {
-                JOptionPane.showMessageDialog(mainPanel, "登录失败，请重试")
-            }
-        }
-
-        // Settings Button Action
-        settingsButton.addActionListener {
-            showSettingsDialog()
-        }
-    }
-
-    private fun addLoginForm(
-        gbc: GridBagConstraints,
-        mainPanel: JPanel
-    ): Triple<JTextField, JPasswordField, JButton> {
-        val formPanel = JPanel(GridBagLayout())
-        val formGbc = GridBagConstraints()
-        formGbc.insets = Insets(5, 5, 5, 5)
-        formGbc.fill = GridBagConstraints.NONE  // 表单不填满整个面板
-        formGbc.anchor = GridBagConstraints.CENTER  // 水平居中
-
-        formGbc.gridx = 0
-        formGbc.gridy = 0
-        formPanel.add(JLabel("用户"), formGbc)
-
-        formGbc.gridx = 1
-        val nameField = JTextField(20)
-        val userName = PropertiesComponent.getInstance().getValue(Constants.WINDY_USER_KEY)
-        if (userName != null && userName != ""){
-            nameField.text = userName
-        }
-        formPanel.add(nameField, formGbc)
-
-        formGbc.gridx = 0
-        formGbc.gridy = 1
-        formPanel.add(JLabel("密码"), formGbc)
-
-        formGbc.gridx = 1
-        val passwordField = JPasswordField(20)
-        formPanel.add(passwordField, formGbc)
-
-        formGbc.gridx = 0
-        formGbc.gridy = 2
-        formGbc.gridwidth = 2
-        formGbc.fill = GridBagConstraints.NONE
-        formGbc.anchor = GridBagConstraints.CENTER
-        val confirmButton = JButton("确认")
-        formPanel.add(confirmButton, formGbc)
+        gbc.gridy = 1
+        gbc.insets = JBUI.insets(0, 0, 4, 0)
+        brand.add(JBLabel("登录 Windy").apply { font = JBFont.h2() }, gbc)
 
         gbc.gridy = 2
-        gbc.gridx = 0
-        gbc.gridwidth = 2  // 跨越两列以确保居中
-        gbc.anchor = GridBagConstraints.CENTER  // 水平居中
-        gbc.insets = Insets(5, 10, 5, 10)
-        gbc.fill = GridBagConstraints.NONE  // 不填充水平方向空间
-        mainPanel.add(formPanel, gbc)
-
-        // 增加填充使内容上下居中
-        gbc.weightx = 1.0
-        gbc.weighty = 0.1
-        gbc.gridx = 0
-        gbc.gridy = 3
-        mainPanel.add(Box.createGlue(), gbc)
-        return Triple(nameField, passwordField, confirmButton)
-    }
-
-    private fun addImageIcon(gbc: GridBagConstraints, mainPanel: JPanel) {
-        // Image row
-        val imageLabel = JLabel()
-        gbc.gridx = 0
-        gbc.gridy = 1
-        gbc.gridwidth = 2  // 跨越两列以确保居中
-        gbc.anchor = GridBagConstraints.CENTER  // 水平居中
-        gbc.fill = GridBagConstraints.NONE  // 不填充水平空间
-        gbc.insets = Insets(10, 10, 10, 10)
-        mainPanel.add(imageLabel, gbc)
-        // 添加窗口大小监听器以调整图片大小
-        mainPanel.addComponentListener(object : ComponentAdapter() {
-            override fun componentResized(e: ComponentEvent?) {
-                val with = mainPanel.width / 3
-                val image = resizeIcon(ImageIcon(javaClass.classLoader.getResource("icons/windy.png")), with, with)
-                imageLabel.icon = image
-            }
-        })
-    }
-
-    private fun authenticateUser(username: String, password: String): Boolean {
-        val windyService = ApplicationManager.getApplication().getService(WindyApplicationService::class.java)
-        val result = windyService.userLogin(LoginParam(username, password))
-        val isSuccess = Objects.nonNull(result) && Objects.nonNull(result!!.token)
-        if (isSuccess){
-            thisLogger().info("user login success: $username")
-            PropertiesComponent.getInstance().setValue(Constants.WINDY_TOKEN_KEY, result!!.token)
+        gbc.insets = JBUI.insets(0)
+        brand.add(JBLabel("管理需求、缺陷、任务与流水线").apply {
+            font = JBFont.small()
+            foreground = UIUtil.getContextHelpForeground()
+        }, gbc)
+        return brand.apply {
+            alignmentX = Component.CENTER_ALIGNMENT
+            maximumSize = Dimension(Int.MAX_VALUE, preferredSize.height)
         }
-        return isSuccess
+    }
+
+    private fun scaledLogo(targetSize: Int): Icon {
+        val icon = IconLoader.getIcon("/icons/windy.svg", javaClass)
+        val scale = if (icon.iconWidth > 0) targetSize.toFloat() / icon.iconWidth else 1f
+        return IconUtil.scale(icon, null, scale)
+    }
+
+    private fun doLogin(
+        name: String,
+        password: String,
+        button: JButton?,
+        showError: (String) -> Unit
+    ) {
+        val properties = PropertiesComponent.getInstance()
+        val server = properties.getValue(Constants.WINDY_SERVER_KEY)
+        if (server.isNullOrBlank()) {
+            showError("服务地址未设置，请先点击下方“服务配置”")
+            return
+        }
+        if (name.isEmpty() || password.isEmpty()) {
+            showError("请输入用户名和密码")
+            return
+        }
+        button?.isEnabled = false
+        button?.text = "登录中..."
+        val windyService = ApplicationManager.getApplication().getService(WindyApplicationService::class.java)
+        ApplicationManager.getApplication().executeOnPooledThread {
+            val result = try {
+                windyService.userLogin(LoginParam(name, password))
+            } catch (e: AuthException) {
+                logger<LoginUIWindow>().warn("login failed: ${e.message}")
+                null
+            } catch (e: Exception) {
+                logger<LoginUIWindow>().warn("login failed", e)
+                null
+            }
+            SwingUtilities.invokeLater {
+                button?.isEnabled = true
+                button?.text = "登录"
+                val token = result?.token
+                if (!token.isNullOrBlank()) {
+                    properties.setValue(Constants.WINDY_USER_KEY, name)
+                    properties.setValue(Constants.WINDY_TOKEN_KEY, token)
+                    switchToBusinessPage()
+                } else {
+                    showError("登录失败，请检查服务地址或用户名密码")
+                }
+            }
+        }
+    }
+
+    private fun openSettingsDialog() {
+        val properties = PropertiesComponent.getInstance()
+        val dialog = SettingsDialog(project, properties.getValue(Constants.WINDY_SERVER_KEY))
+        if (dialog.showAndGet()) {
+            dialog.server?.let { properties.setValue(Constants.WINDY_SERVER_KEY, it) }
+        }
     }
 
     private fun switchToBusinessPage() {
-        val contentManager = toolWindow.contentManager
-        val content = contentManager.factory.createContent(WindyUIWindow(toolWindow).getContent(), null, false)
-        contentManager.removeAllContents(true)
-        contentManager.addContent(content)
+        SwingUtilities.invokeLater {
+            val contentManager = toolWindow.contentManager
+            val content = contentManager.factory.createContent(WindyUIWindow(toolWindow).getContent(), null, false)
+            contentManager.removeAllContents(true)
+            contentManager.addContent(content)
+        }
     }
 
-    private fun showSettingsDialog() {
-        val dialog = JDialog()
-        dialog.title = "服务配置"
-        dialog.isModal = true
-
-        // 设置弹框的大小
-        dialog.setSize(500, 250)
-        dialog.setLocationRelativeTo(null) // 窗口居中
-
-        val panel = JPanel(GridBagLayout())
-        val gbc = GridBagConstraints()
-
-        // 主要内容区域（居中显示）
-        gbc.gridx = 0
-        gbc.gridy = 0
-        gbc.weightx = 1.0
-        gbc.weighty = 1.0
-        gbc.fill = GridBagConstraints.BOTH
-        gbc.insets = Insets(10, 10, 10, 10)
-        val contentPanel = JPanel(GridBagLayout())
-        val contentGbc = GridBagConstraints()
-        contentGbc.insets = Insets(5, 5, 5, 5)
-        contentGbc.anchor = GridBagConstraints.CENTER
-
-        contentGbc.gridx = 0
-        contentGbc.gridy = 0
-        contentPanel.add(JLabel("服务地址"), contentGbc)
-
-        contentGbc.gridx = 1
-        val server = PropertiesComponent.getInstance().getValue(Constants.WINDY_SERVER_KEY)
-        val addressField = JTextField(30)
-        addressField.text = server
-        contentPanel.add(addressField, contentGbc)
-
-        gbc.anchor = GridBagConstraints.CENTER
-        panel.add(contentPanel, gbc)
-
-        // 底部确认按钮
-        gbc.gridx = 0
-        gbc.gridy = 1
-        gbc.weightx = 1.0
-        gbc.weighty = 0.0
-        gbc.fill = GridBagConstraints.HORIZONTAL
-        gbc.anchor = GridBagConstraints.SOUTH
-        val buttonPanel = JPanel(FlowLayout(FlowLayout.RIGHT))
-        val confirmButton = JButton("确认")
-        buttonPanel.add(confirmButton)
-        panel.add(buttonPanel, gbc)
-
-        confirmButton.addActionListener {
-            var server = addressField.text
-            if (server.endsWith("/")) {
-                server = server.substring(0, server.length -1)
-            }
-            PropertiesComponent.getInstance().setValue(Constants.WINDY_SERVER_KEY, server)
-            dialog.dispose()
-        }
-
-        dialog.contentPane.add(panel)
-        dialog.isVisible = true
+    companion object {
+        private const val MAX_FORM_WIDTH = 400
     }
 }
