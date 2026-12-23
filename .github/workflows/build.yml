@@ -245,9 +245,14 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh release create "v${{ needs.build.outputs.version }}" \
+          VERSION="v${{ needs.build.outputs.version }}"
+          if gh release view "$VERSION" >/dev/null 2>&1; then
+            echo "Release $VERSION already exists, skip creating draft."
+            exit 0
+          fi
+          gh release create "$VERSION" \
             --draft \
-            --title "v${{ needs.build.outputs.version }}" \
+            --title "$VERSION" \
             --notes "$(cat << 'EOM'
           ${{ needs.build.outputs.changelog }}
           EOM
