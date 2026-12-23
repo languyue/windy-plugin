@@ -4,6 +4,8 @@
 
 ## [Unreleased]
 
+## [1.2.1] - 2026-12-23
+
 ### 新增特性
 
 - 需求、缺陷、任务列表支持展示名称、状态、优先级、创建时间与停滞时间
@@ -66,7 +68,8 @@
 - 支持用户查看以及修改缺陷、需求、工作项状态
 - 支持添加工作项
 
-[Unreleased]: https://github.com/zhijianfree/windy-plugin/compare/v1.2.0...HEAD
+[Unreleased]: https://github.com/zhijianfree/windy-plugin/compare/v1.2.1...HEAD
+[1.2.1]: https://github.com/zhijianfree/windy-plugin/compare/v1.2.0...v1.2.1
 [1.2.0]: https://github.com/zhijianfree/windy-plugin/compare/v1.0.1...v1.2.0
 [1.0.1]: https://github.com/zhijianfree/windy-plugin/compare/v1.0.0...v1.0.1
 [1.0.0]: https://github.com/zhijianfree/windy-plugin/commits/v1.0.0
