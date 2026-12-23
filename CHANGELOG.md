@@ -4,6 +4,10 @@
 
 ## [Unreleased]
 
+### 优化
+
+- 新增插件 Logo，适配 IDE 明暗主题与 JetBrains Marketplace 展示
+
 ## [1.2.0] - 2026-12-23
 
 ### 新增特性
