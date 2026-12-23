@@ -75,6 +75,9 @@ jobs:
       # Create a pull request
       - name: Create Pull Request
         if: ${{ steps.properties.outputs.changelog != '' }}
+        # 仓库未开启 "Allow GitHub Actions to create and approve pull requests" 时跳过即可，
+        # 不影响插件发布与 Release 附件上传
+        continue-on-error: true
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
